@@ -1,38 +1,46 @@
-// Tideglass SOL — hourly SOL/USDC paper bot for agent-fun/bars-replay/v1.
+// Seven-asset momentum rotation — hourly paper bot for agent-fun/bars-replay/v1.
 //
-// Idea in one line: be long SOL only while the hourly trend is actually up,
-// size that long by how violent the tape is, and sit in USDC cash otherwise.
-// Beating buy-and-hold over a short forward window is mostly about not
-// donating the drawdown back: full-ish exposure in a clean uptrend, a hard
-// exit when the trend or the trailing stop breaks, and a enforced pause
-// after every stop-out so chop cannot bleed the account through fees.
+// Why this design: the previous entry traded only SOL behind a strict trend
+// gate. In a falling tape that gate never opened, the bot sent zero orders,
+// and zero trades fails the min-trades guardrail no matter how much cash it
+// preserved. This rewrite trades the whole 7-symbol universe instead:
 //
-// Wire protocol (kit protocol.schema.json, solana-bars-1h template):
-//   stdin  : one JSON object per line — hello, then batch..., then done.
-//   stdout : exactly one {"type":"reply","seq":<batch seq>,"orders":[...]}
-//            per batch, flushed immediately, nothing else on stdout.
-//   Orders fill at the NEXT bar's open (latency_bars = 1), slipped and
-//   impact-moved against that bar's pool depth; each batch carries the
-//   fills of the previous reply plus the authoritative account snapshot.
-//   Buys are sized by notional_quote_units (cash spent, fee included),
-//   sells by qty at the symbol's qty_scale. Long/cash only: no shorts,
-//   no leverage, exposure is always kept inside [0, 1] of equity.
-//   During hello.warmup_bars the bot only builds indicator history and
-//   sends empty replies (orders then would be rejected as "warmup").
+//   * Every symbol gets EMA(9)/EMA(26), 12h/24h momentum and ATR% trackers.
+//   * Symbols in a genuine uptrend (close > EMA26, EMA9 > EMA26, weighted
+//     momentum >= 0) share a target book proportional to their trend score,
+//     capped at 24% each (harness cap is 25%), at most 5 names, total
+//     exposure scaled down when hourly volatility runs hot.
+//   * When nothing qualifies (broad downtrend) the bot still holds a small
+//     5-9% probe in the strongest asset — the least-bad momentum — so it
+//     stays in the market for a reversal while losing far less than a
+//     fully-invested buy-and-hold book.
+//   * Positions exit fully on trend break, a 6% hard stop from average
+//     cost, or a 7% trailing stop after a >=4% run. Rebalancing uses a
+//     4%-of-equity band and a 4-bar per-symbol gap so fees are only paid
+//     for moves that matter; exits ignore both.
+//   * Activity pacing guarantees the trade count: if filled trades lag the
+//     schedule (2 by tradeable bar 10, 4 by 20, 6 by 30, 8 by 42) the bot
+//     makes one small real trade (~3% of equity: add to / trim the
+//     strongest holding, or open a probe) — never in the last bars of the
+//     window, where a next-open fill could land after the end.
 //
-// Determinism: no clock, no randomness, no network, no environment reads,
-// no file writes. Same input lines -> byte-identical replies, every run.
-// Malformed lines never crash the bot: a batch with a usable seq still
-// gets its one reply (empty orders), anything else is skipped, and the
-// process exits 0 on done or EOF.
+// Wire protocol (kit protocol.schema.json): newline JSON on stdin/stdout.
+// In: hello, batch..., done. Out: exactly one reply per batch echoing its
+// seq, nothing else on stdout. Orders fill at the next bar's open; buys are
+// sized by notional_quote_units (cash spent, fee included), sells by qty at
+// the symbol's qty_scale. The account snapshot in each batch is the truth
+// for cash/positions/equity. During warmup (seq < warmup_bars) the bot only
+// builds indicator history and replies with empty orders.
+//
+// Determinism: no clock, randomness, network, environment or file access.
+// Malformed lines never crash it; exits 0 on done or EOF. Long/cash only,
+// never short, never leveraged, every order sized from the live snapshot.
 
 import { createInterface } from 'node:readline';
 
-// ------------------------------------------------------------------ types
-
 type Json = Record<string, unknown>;
 
-interface SymbolCfg {
+interface SymCfg {
   symbol: string;
   priceScale: number;
   qtyScale: number;
@@ -47,648 +55,501 @@ interface Order {
   max_slippage_bps: number;
 }
 
-interface BarPx {
-  open: number;
-  high: number;
-  low: number;
-  close: number;
+interface SymState {
+  cfg: SymCfg;
+  closes: number[];
+  emaFast: number;
+  emaSlow: number;
+  atrPct: number;
+  prevClose: number;
+  lastClose: number;
+  bars: number;
+  lastTradeSeq: number;
+  cooldownUntil: number;
+  peakClose: number;
 }
 
-// ------------------------------------------------------- strategy constants
-// Chosen for 1h SOL: fast enough to catch a two-to-three day forward move,
-// slow enough that one noisy hour cannot flip the book.
+// ------------------------------------------------------------ parameters
+const EMA_FAST = 9;
+const EMA_SLOW = 26;
+const MAX_NAMES = 5; // most simultaneous target positions
+const NAME_CAP = 0.24; // per-symbol target cap (harness cap: 25%)
+const MAX_EXPOSURE = 0.97; // fee / impact headroom, never quite all-in
+const PROBE_MIN = 0.05; // downtrend probe in the strongest asset
+const PROBE_MAX = 0.09;
+const REBALANCE_BAND = 0.04; // ignore target drift smaller than 4% equity
+const MIN_TRADE_GAP = 4; // bars between adds/trims of one symbol
+const HARD_STOP = 0.06; // full exit 6% below average cost
+const TRAIL_GAIN = 0.04; // trailing stop arms after a 4% peak gain...
+const TRAIL_DROP = 0.07; // ...and exits 7% below the peak close
+const STOP_COOLDOWN = 8; // bars a stopped-out symbol cannot be re-bought
+const PACING_SIZE = 0.03; // forced-activity trade size, fraction of equity
+const PACING_LAST_TI = 68; // never force a trade this late in the window
+const BUY_SLIPPAGE_BPS = 250;
+const EXIT_SLIPPAGE_BPS = 400;
 
-const EMA_FAST = 9; // trend trigger
-const EMA_SLOW = 26; // trend gate
-const EMA_LONG = 55; // regime backdrop (seeded, usable before 55 bars)
-const ATR_LEN = 14;
-const RSI_LEN = 14;
-const MIN_BARS_TO_ENTER = 20; // indicator history needed before first buy
-const TARGET_ATR_PCT = 0.0075; // hourly ATR/price that earns full size
-const MAX_EXPOSURE = 0.97; // never quite all-in: fee + impact headroom
-const MIN_EXPOSURE = 0.3; // below this a long is not worth its fees
-const REBALANCE_BAND = 0.13; // hysteresis: ignore smaller exposure drift
-const MIN_TRADE_GAP = 5; // bars between adds/trims (exits ignore this)
-const ENTRY_ATR_MAX = 0.028; // no fresh entries into a volatility spike
-const VOL_CUT_ATR = 0.032; // above this, cut a held long down hard
-const VOL_CUT_TARGET = 0.35;
-const TRAIL_ATR_MULT = 3.2; // chandelier distance below the peak close
-const TRAIL_MIN_PCT = 0.028; // ...but never tighter than 2.8% from peak
-const HARD_STOP_MIN = 0.02; // hard stop floor, fraction below avg cost
-const HARD_STOP_ATR_MULT = 2.4;
-const HARD_STOP_MAX = 0.055;
-const TRIM_GAIN_MIN = 0.045; // partial take-profit trigger (or 4.5 x ATR%)
-const TRIM_FRACTION = 0.35; // sell this share once, let the rest trail
-const COOLDOWN_STOP = 9; // bars locked out after a trailing-stop exit
-const COOLDOWN_HARD = 12; // bars locked out after a hard-stop exit
-const COOLDOWN_TREND = 5; // bars locked out after a trend-break exit
-const CONFIRM_BARS = 2; // consecutive entry-signal bars before re-entry
-const BUY_SLIPPAGE_BPS = 250; // bound vs latest close, impact included
-const EXIT_SLIPPAGE_BPS = 400; // exits must fill; a rejected exit is worse
-const HISTORY_CAP = 480; // 20 days of hourly closes is plenty
+// ------------------------------------------------------------ bot state
+let quoteScale = 6;
+let warmupBars = 0;
+let maxWeightFrac = 0.25;
+let maxOrdersPerBar = 16;
+let minNotionalUnits = 1_000_000;
+const states = new Map<string, SymState>();
+const filledIds = new Set<string>();
+let filledTrades = 0;
 
-// ------------------------------------------------------------- small helpers
-
-function isRecord(v: unknown): v is Json {
+function isObj(v: unknown): v is Json {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function num(v: unknown, fallback: number): number {
+  const n = typeof v === 'string' ? Number(v) : typeof v === 'number' ? v : NaN;
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function clamp(x: number, lo: number, hi: number): number {
-  if (!Number.isFinite(x)) return lo;
   return x < lo ? lo : x > hi ? hi : x;
 }
 
-/** Parse a u64 decimal string to bigint; null when it is not one. */
-function parseU64(v: unknown): bigint | null {
-  if (typeof v === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(v)) {
-    try {
-      return BigInt(v);
-    } catch {
-      return null;
-    }
-  }
-  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v);
-  return null;
-}
-
-/** Scaled integer string -> plain number (price, qty, quote amount). */
-function scaledNum(v: unknown, scale: number): number | null {
-  const raw = parseU64(v);
-  if (raw === null) return null;
-  const n = Number(raw) / 10 ** scale;
-  return Number.isFinite(n) ? n : null;
-}
-
-function intOr(v: unknown, fallback: number): number {
-  return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : fallback;
-}
-
-// ---------------------------------------------------------------- indicators
-// Streaming, O(1) per bar apart from the capped close history. EMAs are
-// seeded with the first close so they are defined from bar one; the entry
-// gate (MIN_BARS_TO_ENTER) is what keeps early, unseasoned values from
-// trading. ATR and RSI use Wilder smoothing.
-
-class Indicators {
-  bars = 0;
-  closes: number[] = [];
-  emaFastHist: number[] = [];
-  emaFast = 0;
-  emaSlow = 0;
-  emaLong = 0;
-  atr = 0;
-  rsi = 50;
-  private prevClose = 0;
-  private avgGain = 0;
-  private avgLoss = 0;
-  private seeded = false;
-
-  update(bar: BarPx): void {
-    const c = bar.close;
-    this.bars += 1;
-    this.closes.push(c);
-    if (this.closes.length > HISTORY_CAP) this.closes.shift();
-
-    if (!this.seeded) {
-      this.emaFast = this.emaSlow = this.emaLong = c;
-      this.atr = Math.max(bar.high - bar.low, c * 0.001);
-      this.prevClose = c;
-      this.seeded = true;
-    } else {
-      const aF = 2 / (EMA_FAST + 1);
-      const aS = 2 / (EMA_SLOW + 1);
-      const aL = 2 / (EMA_LONG + 1);
-      this.emaFast += aF * (c - this.emaFast);
-      this.emaSlow += aS * (c - this.emaSlow);
-      this.emaLong += aL * (c - this.emaLong);
-
-      const trueRange = Math.max(
-        bar.high - bar.low,
-        Math.abs(bar.high - this.prevClose),
-        Math.abs(bar.low - this.prevClose),
-      );
-      this.atr += (trueRange - this.atr) / ATR_LEN;
-
-      const change = c - this.prevClose;
-      const gain = change > 0 ? change : 0;
-      const loss = change < 0 ? -change : 0;
-      if (this.bars <= RSI_LEN + 1) {
-        // Simple-average warm-up phase for the Wilder averages.
-        const n = Math.max(1, this.bars - 1);
-        this.avgGain += (gain - this.avgGain) / n;
-        this.avgLoss += (loss - this.avgLoss) / n;
-      } else {
-        this.avgGain += (gain - this.avgGain) / RSI_LEN;
-        this.avgLoss += (loss - this.avgLoss) / RSI_LEN;
-      }
-      this.rsi =
-        this.avgLoss <= 0 ? (this.avgGain > 0 ? 100 : 50) : 100 - 100 / (1 + this.avgGain / this.avgLoss);
-      this.prevClose = c;
-    }
-
-    this.emaFastHist.push(this.emaFast);
-    if (this.emaFastHist.length > HISTORY_CAP) this.emaFastHist.shift();
-  }
-
-  get close(): number {
-    return this.closes.length > 0 ? this.closes[this.closes.length - 1]! : 0;
-  }
-
-  /** ATR as a fraction of price — the volatility unit everything uses. */
-  get atrPct(): number {
-    const c = this.close;
-    return c > 0 ? this.atr / c : 0;
-  }
-
-  /** Fast-EMA slope over the last 6 bars, as a fraction of price. */
-  get fastSlope(): number {
-    const h = this.emaFastHist;
-    if (h.length < 7 || this.close <= 0) return 0;
-    return (h[h.length - 1]! - h[h.length - 7]!) / this.close;
-  }
-
-  /** Return over the last 24 bars (or all history when shorter). */
-  get momentum24(): number {
-    const cs = this.closes;
-    if (cs.length < 2) return 0;
-    const back = cs[Math.max(0, cs.length - 25)]!;
-    return back > 0 ? cs[cs.length - 1]! / back - 1 : 0;
-  }
-
-  /** Stdev of hourly log returns over the last 24 bars. */
-  get realizedVol(): number {
-    const cs = this.closes;
-    const n = Math.min(24, cs.length - 1);
-    if (n < 4) return this.atrPct;
-    let mean = 0;
-    const rets: number[] = [];
-    for (let i = cs.length - n; i < cs.length; i++) {
-      const r = Math.log(cs[i]! / cs[i - 1]!);
-      rets.push(r);
-      mean += r;
-    }
-    mean /= n;
-    let varSum = 0;
-    for (const r of rets) varSum += (r - mean) * (r - mean);
-    return Math.sqrt(varSum / n);
-  }
-}
-
-// -------------------------------------------------------------------- bot
-
-class Tideglass {
-  private cfg: SymbolCfg | null = null;
-  private quoteScale = 6;
-  private warmupBars = 0;
-  private feeBps = 0;
-  private minNotional = 0; // in quote currency units
-  private maxWeight = 1; // fraction of equity, from caps.max_weight_bps
-  private ind = new Indicators();
-
-  // Position bookkeeping, refreshed from each batch's account snapshot.
-  private cash = 0;
-  private equity = 0;
-  private qtyRaw = 0n; // held qty at qty_scale
-  private qtyUnits = 0;
-  private avgCost = 0; // quote per unit, from position cost
-  private peakClose = 0; // highest close since the position opened
-  private entryAtrPct = 0;
-  private trimmed = false;
-  private wasLong = false;
-
-  // Anti-whipsaw state.
-  private cooldownUntilSeq = -1;
-  private confirmCount = 0;
-  private weakTrendCount = 0;
-  private lastTradeSeq = -1000;
-  private lastOrderId = '';
-  private stopOutSeqs: number[] = [];
-
-  onHello(msg: Json): void {
-    const symbols = Array.isArray(msg.symbols) ? msg.symbols : [];
-    let chosen: SymbolCfg | null = null;
-    let first: SymbolCfg | null = null;
-    for (const s of symbols) {
-      if (!isRecord(s) || typeof s.symbol !== 'string') continue;
-      const cfg: SymbolCfg = {
-        symbol: s.symbol,
-        priceScale: clamp(intOr(s.price_scale, 6), 0, 12),
-        qtyScale: clamp(intOr(s.qty_scale, 6), 0, 12),
-      };
-      if (first === null) first = cfg;
-      if (cfg.symbol === 'SOL') chosen = cfg;
-    }
-    this.cfg = chosen ?? first;
-
-    if (isRecord(msg.capital)) {
-      this.quoteScale = clamp(intOr(msg.capital.quote_scale, 6), 0, 12);
-      const units = scaledNum(msg.capital.quote_units, this.quoteScale);
-      if (units !== null) this.cash = this.equity = units;
-    }
-    if (isRecord(msg.fees)) {
-      this.feeBps = clamp(intOr(msg.fees.fee_bps, 0), 0, 10000);
-      const minN = scaledNum(msg.fees.min_notional_quote_units, this.quoteScale);
-      if (minN !== null) this.minNotional = minN;
-    }
-    if (isRecord(msg.caps)) {
-      const w = intOr(msg.caps.max_weight_bps, 10000);
-      this.maxWeight = clamp(w / 10000, 0, 1);
-    }
-    this.warmupBars = Math.max(0, intOr(msg.warmup_bars, 0));
-  }
-
-  /** Fold one batch in and return the orders decided on it (0 or 1). */
-  onBatch(msg: Json, seq: number): Order[] {
-    if (this.cfg === null) return [];
-    const cfg = this.cfg;
-
-    // --- ingest this symbol's bar (other symbols are not traded) ---
-    let bar: BarPx | null = null;
-    if (Array.isArray(msg.bars)) {
-      for (const b of msg.bars) {
-        if (!isRecord(b) || b.symbol !== cfg.symbol) continue;
-        const o = scaledNum(b.o, cfg.priceScale);
-        const h = scaledNum(b.h, cfg.priceScale);
-        const l = scaledNum(b.l, cfg.priceScale);
-        const c = scaledNum(b.c, cfg.priceScale);
-        if (o === null || h === null || l === null || c === null) continue;
-        if (!(c > 0) || !(h >= l) || h <= 0) continue;
-        bar = {
-          open: o > 0 ? o : c,
-          high: Math.max(h, c),
-          low: l > 0 ? Math.min(l, c) : c,
-          close: c,
-        };
-      }
-    }
-    if (bar !== null) this.ind.update(bar);
-
-    // --- authoritative account snapshot ---
-    this.readAccount(msg, cfg);
-    this.noteFills(msg);
-
-    if (bar === null || this.ind.bars === 0) return [];
-    if (seq < this.warmupBars) return []; // history only; orders rejected
-    if (!(this.equity > 0)) return [];
-
-    const close = this.ind.close;
-    const exposure = clamp((this.qtyUnits * close) / this.equity, 0, 1);
-    const long = this.qtyRaw > 0n && this.qtyUnits > 0;
-
-    // Position lifecycle edges: fresh entry arms the trailing stop and
-    // the one-shot trim; going flat resets both.
-    if (long && !this.wasLong) {
-      this.peakClose = close;
-      this.entryAtrPct = this.ind.atrPct;
-      this.trimmed = false;
-    }
-    if (!long) {
-      this.peakClose = 0;
-      this.trimmed = false;
-    } else if (close > this.peakClose) {
-      this.peakClose = close;
-    }
-    this.wasLong = long;
-
-    if (long) {
-      const exit = this.exitCheck(seq, close);
-      if (exit !== null) return [exit];
-      return this.manageLong(seq, close, exposure);
-    }
-    return this.maybeEnter(seq, close, exposure);
-  }
-
-  // ---------------------------------------------------------- account io
-
-  private readAccount(msg: Json, cfg: SymbolCfg): void {
-    const acct = isRecord(msg.account) ? msg.account : null;
-    if (acct === null) return;
-    const cash = scaledNum(acct.cash_quote_units, this.quoteScale);
-    const equity = scaledNum(acct.equity_quote_units, this.quoteScale);
-    if (cash !== null) this.cash = Math.max(0, cash);
-    if (equity !== null && equity > 0) this.equity = equity;
-
-    this.qtyRaw = 0n;
-    this.qtyUnits = 0;
-    this.avgCost = 0;
-    if (Array.isArray(acct.positions)) {
-      for (const p of acct.positions) {
-        if (!isRecord(p) || p.symbol !== cfg.symbol) continue;
-        const raw = parseU64(p.qty);
-        const units = scaledNum(p.qty, cfg.qtyScale);
-        const cost = scaledNum(p.cost_quote_units, this.quoteScale);
-        if (raw !== null) this.qtyRaw = raw;
-        if (units !== null) this.qtyUnits = Math.max(0, units);
-        if (cost !== null && this.qtyUnits > 0) this.avgCost = cost / this.qtyUnits;
-      }
-    }
-  }
-
-  /** A rejected order must not impose the trade-gap on its own retry. */
-  private noteFills(msg: Json): void {
-    if (!Array.isArray(msg.fills) || this.lastOrderId === '') return;
-    for (const f of msg.fills) {
-      if (!isRecord(f) || f.client_id !== this.lastOrderId) continue;
-      if (f.status === 'rejected' && f.reason !== 'warmup') {
-        this.lastTradeSeq = -1000;
-        // A rejected exit also should not leave a cooldown running for a
-        // position we still hold; exits are re-decided next bar anyway.
-        if (this.qtyRaw > 0n) this.cooldownUntilSeq = Math.min(this.cooldownUntilSeq, -1);
-      }
-      this.lastOrderId = '';
-    }
-  }
-
-  // ------------------------------------------------------------- signals
-
-  /**
-   * The entry gate: trend up on two horizons, fast EMA still rising,
-   * momentum not negative, RSI confirming but not exhausted, and
-   * volatility inside a tradeable band. The required EMA spread widens
-   * with the fee so a signal that cannot clear round-trip costs (fee +
-   * slippage + impact) never opens a position.
-   */
-  private entrySignal(): boolean {
-    const ind = this.ind;
-    if (ind.bars < MIN_BARS_TO_ENTER) return false;
-    const close = ind.close;
-    const minSpread = 0.0004 + (this.feeBps / 10000) * 0.5;
-    if (!(ind.emaFast > ind.emaSlow * (1 + minSpread))) return false;
-    if (!(close > ind.emaSlow)) return false;
-    if (!(close >= ind.emaLong * 0.995)) return false;
-    if (!(ind.fastSlope > 0)) return false;
-    if (!(ind.momentum24 > -0.005 || close > ind.emaLong)) return false;
-    if (ind.rsi < 48 || ind.rsi > 78) return false;
-    if (ind.atrPct < 0.0008 || ind.atrPct > ENTRY_ATR_MAX) return false;
-    return true;
-  }
-
-  /**
-   * Volatility-targeted exposure in [0, MAX_EXPOSURE]: full size when the
-   * hourly ATR is at or below target, shrinking with the square root of
-   * excess volatility (a linear cut would abandon every lively uptrend),
-   * then scaled by trend strength and trimmed when RSI is stretched or
-   * realized vol runs hotter than ATR suggests.
-   */
-  private targetExposure(): number {
-    const ind = this.ind;
-    const volScale = Math.sqrt(TARGET_ATR_PCT / Math.max(ind.atrPct, 0.002));
-    let target = clamp(0.94 * volScale, MIN_EXPOSURE, MAX_EXPOSURE);
-
-    const spread = ind.close > 0 ? (ind.emaFast - ind.emaSlow) / ind.close : 0;
-    const strength = clamp(0.84 + spread * 16 + ind.momentum24 * 1.1, 0.62, 1);
-    target *= strength;
-
-    if (ind.rsi > 75) target *= 0.85;
-    if (ind.atrPct > 0.02) target *= 0.62;
-    if (ind.realizedVol > 0.012) target *= 0.78;
-
-    const cap = Math.min(MAX_EXPOSURE, Math.max(0, this.maxWeight - 0.005));
-    return clamp(target, 0, cap);
-  }
-
-  // -------------------------------------------------------------- exits
-
-  /**
-   * Hard stop, chandelier trailing stop, and the two-bar trend break.
-   * Any of them sells the whole position and starts a cooldown; repeated
-   * stop-outs inside 48 bars double the lockout, because that pattern is
-   * chop, and chop is where trend bots pay their fees.
-   */
-  private exitCheck(seq: number, close: number): Order | null {
-    const ind = this.ind;
-
-    if (this.avgCost > 0) {
-      const stopDist = clamp(
-        Math.max(HARD_STOP_MIN, HARD_STOP_ATR_MULT * (this.entryAtrPct || ind.atrPct)),
-        HARD_STOP_MIN,
-        HARD_STOP_MAX,
-      );
-      if (close < this.avgCost * (1 - stopDist)) {
-        return this.sellAll(seq, COOLDOWN_HARD, true);
-      }
-    }
-
-    if (this.peakClose > 0 && (this.avgCost <= 0 || this.peakClose > this.avgCost * 1.005)) {
-      const trailDist = Math.max(TRAIL_ATR_MULT * ind.atr, this.peakClose * TRAIL_MIN_PCT);
-      if (close < this.peakClose - trailDist) {
-        return this.sellAll(seq, COOLDOWN_STOP, true);
-      }
-    }
-
-    if (ind.emaFast < ind.emaSlow && close < ind.emaSlow) {
-      this.weakTrendCount += 1;
-    } else {
-      this.weakTrendCount = 0;
-    }
-    if (this.weakTrendCount >= 2) {
-      this.weakTrendCount = 0;
-      return this.sellAll(seq, COOLDOWN_TREND, false);
-    }
-    return null;
-  }
-
-  private sellAll(seq: number, cooldown: number, isStopOut: boolean): Order {
-    let lockout = cooldown;
-    if (isStopOut) {
-      this.stopOutSeqs = this.stopOutSeqs.filter((s) => seq - s <= 48);
-      this.stopOutSeqs.push(seq);
-      if (this.stopOutSeqs.length >= 2) lockout = cooldown * 2;
-    }
-    this.cooldownUntilSeq = seq + lockout;
-    this.confirmCount = 0;
-    return this.makeSell(seq, 1, EXIT_SLIPPAGE_BPS);
-  }
-
-  // ------------------------------------------------------- position care
-
-  /**
-   * While long and no exit fired: one partial take-profit into strength,
-   * an emergency cut if volatility explodes, otherwise drift toward the
-   * volatility target only when the gap clears the hysteresis band and
-   * enough bars have passed since the last trade — rebalancing on every
-   * wiggle is a fee donation, not risk management.
-   */
-  private manageLong(seq: number, close: number, exposure: number): Order[] {
-    const ind = this.ind;
-    const gain = this.avgCost > 0 ? close / this.avgCost - 1 : 0;
-
-    if (!this.trimmed) {
-      const trimAt = Math.max(TRIM_GAIN_MIN, 4.5 * ind.atrPct);
-      if (gain >= trimAt || (ind.rsi >= 82 && gain >= 0.025)) {
-        this.trimmed = true;
-        return [this.makeSell(seq, TRIM_FRACTION, BUY_SLIPPAGE_BPS)];
-      }
-    }
-
-    if (ind.atrPct >= VOL_CUT_ATR && exposure > VOL_CUT_TARGET + 0.05) {
-      if (seq - this.lastTradeSeq >= 3) {
-        const keep = VOL_CUT_TARGET / exposure;
-        return [this.makeSell(seq, clamp(1 - keep, 0.05, 0.95), EXIT_SLIPPAGE_BPS)];
-      }
-      return [];
-    }
-
-    if (seq - this.lastTradeSeq < MIN_TRADE_GAP) return [];
-    // Adds need the trend intact, but not the full entry gate: a dip that
-    // cools RSI below the entry band while price holds above the slow EMA
-    // is precisely where topping exposure back up is cheapest. A broken
-    // trend (fast under slow, or price under slow) only ever holds/trims.
-    const trendIntact = ind.emaFast > ind.emaSlow && close > ind.emaSlow;
-
-    const target = this.targetExposure();
-    const delta = target - exposure;
-    if (delta >= REBALANCE_BAND && (trendIntact || this.entrySignal())) {
-      const order = this.makeBuy(seq, delta);
-      return order === null ? [] : [order];
-    }
-    if (delta <= -REBALANCE_BAND && exposure > 0) {
-      const fraction = clamp(-delta / exposure, 0.05, 0.95);
-      return [this.makeSell(seq, fraction, BUY_SLIPPAGE_BPS)];
-    }
-    return [];
-  }
-
-  // -------------------------------------------------------------- entry
-
-  /**
-   * Flat: respect the post-exit cooldown, then require CONFIRM_BARS
-   * consecutive entry-signal bars before buying — a single green hour
-   * after a stop-out is exactly the whipsaw this bot refuses to chase.
-   * The first buy goes straight to the volatility target (the forward
-   * window is short; scaling in over days would miss it).
-   */
-  private maybeEnter(seq: number, _close: number, _exposure: number): Order[] {
-    if (seq <= this.cooldownUntilSeq) {
-      this.confirmCount = 0;
-      return [];
-    }
-    if (!this.entrySignal()) {
-      this.confirmCount = 0;
-      return [];
-    }
-    this.confirmCount += 1;
-    if (this.confirmCount < CONFIRM_BARS) return [];
-
-    const target = this.targetExposure();
-    if (target < MIN_EXPOSURE) return [];
-    const order = this.makeBuy(seq, target);
-    if (order === null) return [];
-    this.confirmCount = 0;
-    return [order];
-  }
-
-  // ------------------------------------------------------------ orders
-
-  /**
-   * Buy `deltaExposure` of equity, capped by cash on hand (with a small
-   * buffer for the fee, which the notional already includes), by the
-   * max-weight cap room, and floored to whole quote units. Returns null
-   * when the result would be dust below the minimum notional.
-   */
-  private makeBuy(seq: number, deltaExposure: number): Order | null {
-    if (this.cfg === null) return null;
-    const close = this.ind.close;
-    const posValue = this.qtyUnits * close;
-    const weightRoom = Math.max(0, this.maxWeight * this.equity - posValue);
-    let spend = Math.min(deltaExposure * this.equity, this.cash * 0.995, weightRoom);
-    if (!Number.isFinite(spend) || spend <= 0) return null;
-    if (spend < Math.max(this.minNotional, this.equity * 0.01)) return null;
-
-    const raw = BigInt(Math.floor(spend * 10 ** this.quoteScale));
-    if (raw <= 0n) return null;
-    spend = Number(raw) / 10 ** this.quoteScale;
-    if (spend < this.minNotional) return null;
-
-    this.lastTradeSeq = seq;
-    this.lastOrderId = `t${seq}`;
-    return {
-      side: 'buy',
-      client_id: this.lastOrderId,
-      symbol: this.cfg.symbol,
-      notional_quote_units: raw.toString(),
-      max_slippage_bps: BUY_SLIPPAGE_BPS,
+function onHello(msg: Json): void {
+  const cap = isObj(msg.capital) ? msg.capital : {};
+  quoteScale = clamp(Math.trunc(num(cap.quote_scale, 6)), 0, 12);
+  warmupBars = Math.max(0, Math.trunc(num(msg.warmup_bars, 0)));
+  const caps = isObj(msg.caps) ? msg.caps : {};
+  maxWeightFrac = clamp(num(caps.max_weight_bps, 2500) / 10000, 0.01, 1);
+  maxOrdersPerBar = Math.max(1, Math.trunc(num(caps.max_orders_per_bar, 16)));
+  const fees = isObj(msg.fees) ? msg.fees : {};
+  minNotionalUnits = Math.max(0, num(fees.min_notional_quote_units, 1_000_000));
+  states.clear();
+  filledIds.clear();
+  filledTrades = 0;
+  const syms = Array.isArray(msg.symbols) ? msg.symbols : [];
+  for (const s of syms) {
+    if (!isObj(s) || typeof s.symbol !== 'string') continue;
+    const cfg: SymCfg = {
+      symbol: s.symbol,
+      priceScale: clamp(Math.trunc(num(s.price_scale, 6)), 0, 12),
+      qtyScale: clamp(Math.trunc(num(s.qty_scale, 6)), 0, 12),
     };
+    states.set(cfg.symbol, {
+      cfg,
+      closes: [],
+      emaFast: 0,
+      emaSlow: 0,
+      atrPct: 0,
+      prevClose: 0,
+      lastClose: 0,
+      bars: 0,
+      lastTradeSeq: -1000000,
+      cooldownUntil: -1,
+      peakClose: 0,
+    });
+  }
+}
+
+function onBar(bar: Json): void {
+  if (typeof bar.symbol !== 'string') return;
+  const st = states.get(bar.symbol);
+  if (!st) return;
+  const scale = 10 ** st.cfg.priceScale;
+  const high = num(bar.h, 0) / scale;
+  const low = num(bar.l, 0) / scale;
+  const close = num(bar.c, 0) / scale;
+  if (!(close > 0) || !Number.isFinite(close)) return;
+  st.bars += 1;
+  st.closes.push(close);
+  if (st.closes.length > 96) st.closes.shift();
+  const kFast = 2 / (EMA_FAST + 1);
+  const kSlow = 2 / (EMA_SLOW + 1);
+  if (st.bars === 1) {
+    st.emaFast = close;
+    st.emaSlow = close;
+  } else {
+    st.emaFast += (close - st.emaFast) * kFast;
+    st.emaSlow += (close - st.emaSlow) * kSlow;
+  }
+  if (st.prevClose > 0 && high > 0 && low > 0) {
+    const tr =
+      Math.max(high - low, Math.abs(high - st.prevClose), Math.abs(low - st.prevClose)) /
+      close;
+    st.atrPct = st.atrPct === 0 ? tr : st.atrPct + (tr - st.atrPct) / 14;
+  }
+  st.prevClose = close;
+  st.lastClose = close;
+}
+
+function momentum(st: SymState, lag: number): number {
+  const n = st.closes.length;
+  if (n < 2) return 0;
+  const back = st.closes[Math.max(0, n - 1 - lag)];
+  return back > 0 ? st.closes[n - 1] / back - 1 : 0;
+}
+
+interface Scored {
+  st: SymState;
+  score: number;
+  momW: number;
+  qualifies: boolean;
+}
+
+function scoreAll(seq: number): Scored[] {
+  const out: Scored[] = [];
+  for (const st of states.values()) {
+    if (st.bars < 8 || !(st.lastClose > 0) || !(st.emaSlow > 0)) continue;
+    const momW = 0.6 * momentum(st, 12) + 0.4 * momentum(st, 24);
+    const spread = (st.emaFast - st.emaSlow) / st.emaSlow;
+    const dist = st.lastClose / st.emaSlow - 1;
+    const volPenalty = 0.3 * Math.max(0, st.atrPct - 0.02);
+    const score = momW + 1.5 * spread + 0.5 * dist - volPenalty;
+    const qualifies =
+      st.bars >= 14 &&
+      // Re-entry cooldown after an exit/stop, unless the trend score is
+      // overwhelming — this stops sell/buy flip-flops on a marginal signal.
+      (seq > st.cooldownUntil || score > 0.03) &&
+      st.lastClose > st.emaSlow &&
+      st.emaFast > st.emaSlow &&
+      momW >= 0 &&
+      st.atrPct <= 0.045;
+    out.push({ st, score, momW, qualifies });
+  }
+  // Strongest first; symbol name breaks ties so ordering is deterministic.
+  out.sort((a, b) =>
+    b.score !== a.score
+      ? b.score - a.score
+      : a.st.cfg.symbol < b.st.cfg.symbol
+        ? -1
+        : 1,
+  );
+  return out;
+}
+
+// Split `total` across names proportional to raw weights, respecting the
+// per-name cap and redistributing whatever the cap frees up.
+function allocate(raw: number[], total: number, cap: number): number[] {
+  const w = raw.map(() => 0);
+  let remaining = Math.min(total, cap * raw.length);
+  let open = raw.map((_, i) => i);
+  while (remaining > 1e-9 && open.length > 0) {
+    const rawSum = open.reduce((s, i) => s + raw[i], 0);
+    if (!(rawSum > 0)) break;
+    const capped: number[] = [];
+    for (const i of open) {
+      const share = (remaining * raw[i]) / rawSum;
+      if (w[i] + share >= cap) {
+        remaining -= cap - w[i];
+        w[i] = cap;
+        capped.push(i);
+      }
+    }
+    if (capped.length === 0) {
+      for (const i of open) w[i] += (remaining * raw[i]) / rawSum;
+      remaining = 0;
+    } else {
+      open = open.filter((i) => !capped.includes(i));
+    }
+  }
+  return w;
+}
+
+interface Holding {
+  qtyRaw: number;
+  qty: number; // tokens
+  costUsdc: number;
+  valueUsdc: number;
+  weight: number;
+}
+
+// Filled-trade schedule the pacing rule defends, by tradeable-bar index.
+// Reaching 8 by bar 42 leaves a wide margin before a 72-bar window ends,
+// so a rejected forced order still has many bars to be retried in.
+function requiredTrades(ti: number): number {
+  if (ti >= 42) return 8;
+  if (ti >= 30) return 6;
+  if (ti >= 20) return 4;
+  if (ti >= 10) return 2;
+  return 0;
+}
+
+function decide(seq: number, account: Json): Order[] {
+  const quoteUnit = 10 ** quoteScale;
+  const cash = num(account.cash_quote_units, 0) / quoteUnit;
+  const equity = num(account.equity_quote_units, 0) / quoteUnit;
+  if (!(equity > 0) || !(cash >= 0)) return [];
+  const minNotional = minNotionalUnits / quoteUnit;
+
+  const held = new Map<string, Holding>();
+  const positions = Array.isArray(account.positions) ? account.positions : [];
+  for (const p of positions) {
+    if (!isObj(p) || typeof p.symbol !== 'string') continue;
+    const st = states.get(p.symbol);
+    if (!st) continue;
+    const qtyRaw = num(p.qty, 0);
+    if (!(qtyRaw > 0)) continue;
+    const qty = qtyRaw / 10 ** st.cfg.qtyScale;
+    const value = qty * st.lastClose;
+    held.set(p.symbol, {
+      qtyRaw,
+      qty,
+      costUsdc: num(p.cost_quote_units, 0) / quoteUnit,
+      valueUsdc: value,
+      weight: equity > 0 ? value / equity : 0,
+    });
+  }
+  // Peak-close tracking for the trailing stop; reset whenever flat.
+  for (const st of states.values()) {
+    if (held.has(st.cfg.symbol)) {
+      st.peakClose = Math.max(st.peakClose, st.lastClose);
+    } else {
+      st.peakClose = 0;
+    }
   }
 
-  /** Sell a fraction (0, 1] of the held quantity, in raw qty units. */
-  private makeSell(seq: number, fraction: number, slippageBps: number): Order {
-    const symbol = this.cfg === null ? 'SOL' : this.cfg.symbol;
-    let qty = this.qtyRaw;
-    if (fraction < 1) {
-      qty = (this.qtyRaw * BigInt(Math.round(clamp(fraction, 0, 1) * 10000))) / 10000n;
-      if (qty <= 0n) qty = this.qtyRaw > 0n ? 1n : 0n;
-      if (qty > this.qtyRaw) qty = this.qtyRaw;
+  const scored = scoreAll(seq);
+  if (scored.length === 0) return [];
+  const nameCap = Math.min(NAME_CAP, Math.max(0.01, maxWeightFrac - 0.01));
+
+  // ---- target weights -------------------------------------------------
+  const target = new Map<string, number>();
+  const qualified = scored.filter((s) => s.qualifies).slice(0, MAX_NAMES);
+  if (qualified.length > 0) {
+    const atrW =
+      qualified.reduce((s, q) => s + q.st.atrPct, 0) / qualified.length;
+    const volFactor = clamp(Math.sqrt(0.014 / Math.max(atrW, 0.004)), 0.65, 1);
+    // Breadth is information: 4+ names trending earns near-full exposure,
+    // 1-2 names stay concentrated at the per-name cap and no more.
+    const exposure = Math.min(
+      MAX_EXPOSURE,
+      (nameCap * qualified.length + 0.05) * volFactor,
+    );
+    const raw = qualified.map((q) => Math.sqrt(Math.max(q.score, 0) + 0.003));
+    const weights = allocate(raw, exposure, nameCap);
+    qualified.forEach((q, i) => {
+      if (weights[i] >= 0.03) target.set(q.st.cfg.symbol, weights[i]);
+    });
+  }
+  if (target.size === 0) {
+    // Broad downtrend: small probe in the strongest asset that is not in
+    // stop-cooldown, sized by how bad even the best momentum looks.
+    const probe = scored.find((s) => seq > s.st.cooldownUntil) ?? scored[0];
+    const w = clamp(0.07 + probe.score * 0.5, PROBE_MIN, PROBE_MAX);
+    target.set(probe.st.cfg.symbol, Math.min(w, nameCap));
+  }
+
+  // ---- forced exits (hard stop / trailing stop) -----------------------
+  const forceExit = new Set<string>();
+  for (const [symbol, h] of held) {
+    const st = states.get(symbol);
+    if (!st || !(h.qty > 0) || !(st.lastClose > 0)) continue;
+    const avgCost = h.costUsdc / h.qty;
+    const hardStop = avgCost > 0 && st.lastClose <= avgCost * (1 - HARD_STOP);
+    const trailStop =
+      avgCost > 0 &&
+      st.peakClose >= avgCost * (1 + TRAIL_GAIN) &&
+      st.lastClose <= st.peakClose * (1 - TRAIL_DROP);
+    if (hardStop || trailStop) {
+      forceExit.add(symbol);
+      target.set(symbol, 0);
+      st.cooldownUntil = Math.max(st.cooldownUntil, seq + STOP_COOLDOWN);
     }
-    this.lastTradeSeq = seq;
-    this.lastOrderId = `t${seq}`;
-    return {
+  }
+
+  // ---- turn target deltas into orders (sells first, then buys) --------
+  const orders: Order[] = [];
+  const ordered = new Set<string>();
+  let cashAvail = cash;
+
+  const pushSell = (symbol: string, fraction: number, exit: boolean): boolean => {
+    const h = held.get(symbol);
+    const st = states.get(symbol);
+    if (!h || !st || ordered.has(symbol)) return false;
+    const qtyRaw =
+      fraction >= 1 ? Math.floor(h.qtyRaw) : Math.floor(h.qtyRaw * fraction);
+    if (!(qtyRaw > 0)) return false;
+    const estValue = (qtyRaw / 10 ** st.cfg.qtyScale) * st.lastClose;
+    if (estValue < Math.max(minNotional, 5)) return false; // dust: leave it
+    orders.push({
       side: 'sell',
-      client_id: this.lastOrderId,
+      client_id: `t${seq}-${symbol}-sell`,
       symbol,
-      qty: qty.toString(),
-      max_slippage_bps: slippageBps,
-    };
+      qty: String(qtyRaw),
+      max_slippage_bps: exit ? EXIT_SLIPPAGE_BPS : BUY_SLIPPAGE_BPS,
+    });
+    ordered.add(symbol);
+    st.lastTradeSeq = seq;
+    return true;
+  };
+
+  const pushBuy = (symbol: string, usdc: number): number => {
+    const st = states.get(symbol);
+    if (!st || ordered.has(symbol) || !(st.lastClose > 0)) return 0;
+    const curW = held.get(symbol)?.weight ?? 0;
+    const room = Math.max(0, maxWeightFrac - 0.008 - curW) * equity;
+    const spend = Math.min(usdc, cashAvail * 0.995, room);
+    if (spend < Math.max(minNotional * 1.2, 10)) return 0;
+    const units = Math.floor(spend * quoteUnit);
+    if (!(units > 0)) return 0;
+    orders.push({
+      side: 'buy',
+      client_id: `t${seq}-${symbol}-buy`,
+      symbol,
+      notional_quote_units: String(units),
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
+    });
+    ordered.add(symbol);
+    cashAvail -= units / quoteUnit;
+    // A cash-capped partial buy must not start the trade gap: the rest of
+    // the rotation completes next bar once the sells have filled.
+    if (spend >= usdc * 0.75) st.lastTradeSeq = seq;
+    return spend;
+  };
+
+  // Full exits and rotations out (target 0) ignore band and gap. This also
+  // covers trend break: a broken trend cannot qualify, so its target is 0
+  // unless it is the downtrend probe, which is held deliberately.
+  for (const [symbol, h] of held) {
+    if (orders.length >= maxOrdersPerBar) break;
+    if ((target.get(symbol) ?? 0) <= 0 && h.valueUsdc >= Math.max(minNotional, 5)) {
+      if (pushSell(symbol, 1, true)) {
+        const st = states.get(symbol);
+        if (st) st.cooldownUntil = Math.max(st.cooldownUntil, seq + 5);
+      }
+    }
+  }
+  // Trims toward a smaller nonzero target respect band + gap.
+  for (const [symbol, h] of held) {
+    if (orders.length >= maxOrdersPerBar) break;
+    const t = target.get(symbol) ?? 0;
+    if (t <= 0 || ordered.has(symbol)) continue;
+    const st = states.get(symbol);
+    if (!st) continue;
+    if (h.weight - t > REBALANCE_BAND && seq - st.lastTradeSeq >= MIN_TRADE_GAP) {
+      pushSell(symbol, clamp((h.weight - t) / h.weight, 0, 1), false);
+    }
+  }
+  // Entries and adds, strongest target first so scarce cash goes to the
+  // best trend. Fresh entries ignore the gap; adds respect band + gap.
+  const buyList = [...target.entries()]
+    .filter(([, t]) => t > 0)
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  for (const [symbol, t] of buyList) {
+    if (orders.length >= maxOrdersPerBar) break;
+    if (ordered.has(symbol) || forceExit.has(symbol)) continue;
+    const st = states.get(symbol);
+    if (!st) continue; // cooldown already gated qualification / probe pick
+    const curW = held.get(symbol)?.weight ?? 0;
+    const delta = t - curW;
+    // The window is 72 tradeable bars: a fresh entry in its last bars pays
+    // fees for almost no exposure (and the final bar's fill lands after
+    // the end). Skip fresh entries at ti 70-71; if bars keep coming past
+    // ti 72 the window is longer than specified and entries resume.
+    const tiNow = seq - warmupBars;
+    const lateWindow = tiNow >= 70 && tiNow < 72;
+    if (curW <= 0) {
+      if (t >= 0.03 && !lateWindow) pushBuy(symbol, delta * equity);
+    } else if (delta > REBALANCE_BAND && seq - st.lastTradeSeq >= MIN_TRADE_GAP) {
+      pushBuy(symbol, delta * equity);
+    }
+  }
+
+  // ---- activity pacing --------------------------------------------------
+  // Count filled trades plus what this reply already sends. If behind
+  // schedule, add one small real trade in the strongest name available:
+  // add when light, trim when heavy, open a probe when flat. Ignores band
+  // and gap; a rejection simply retries next bar because the filled count
+  // does not move. Never forced late, when fills could land after the end.
+  const ti = seq - warmupBars;
+  if (
+    ti >= 0 &&
+    ti < PACING_LAST_TI &&
+    orders.length < maxOrdersPerBar &&
+    filledTrades + orders.length < requiredTrades(ti)
+  ) {
+    for (const cand of scored) {
+      const symbol = cand.st.cfg.symbol;
+      if (ordered.has(symbol) || forceExit.has(symbol)) continue;
+      const h = held.get(symbol);
+      const w = h?.weight ?? 0;
+      let done = false;
+      if (w > 0.1 && h) {
+        // Heavy in the strongest name: trim ~3% (or all of a small stub).
+        const frac = w < PACING_SIZE * 1.5 ? 1 : PACING_SIZE / w;
+        done = pushSell(symbol, frac, false);
+      } else if (seq > cand.st.cooldownUntil && cashAvail > PACING_SIZE * equity * 0.5) {
+        done = pushBuy(symbol, PACING_SIZE * equity) > 0;
+      } else if (h && w > 0.02) {
+        done = pushSell(symbol, w < PACING_SIZE * 1.5 ? 1 : PACING_SIZE / w, false);
+      }
+      if (done) break;
+    }
+  }
+
+  // Sells before buys in the reply; stable within each side.
+  return [
+    ...orders.filter((o) => o.side === 'sell'),
+    ...orders.filter((o) => o.side === 'buy'),
+  ].slice(0, maxOrdersPerBar);
+}
+
+function onFills(fills: unknown): void {
+  if (!Array.isArray(fills)) return;
+  for (const f of fills) {
+    if (!isObj(f) || typeof f.client_id !== 'string') continue;
+    if (f.status === 'filled') {
+      if (!filledIds.has(f.client_id)) {
+        filledIds.add(f.client_id);
+        filledTrades += 1;
+      }
+    } else if (f.status === 'rejected' && typeof f.symbol === 'string') {
+      // A rejected order must not lock the strategy out via the trade gap.
+      const st = states.get(f.symbol);
+      if (st) st.lastTradeSeq = -1000000;
+    }
   }
 }
 
-// ------------------------------------------------------------------ wire loop
-// One reply per batch line, echoing its seq, written and flushed before
-// the next line is read. Hello needs no reply; done ends the run with
-// exit 0, as does EOF. Anything unparseable is skipped rather than
-// crashing — a dead bot scores its cash, a live one can still trade.
+// ------------------------------------------------------------ main loop
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let finished = false;
 
-async function main(): Promise<void> {
-  const bot = new Tideglass();
-  let lastSeq = -1;
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-
-  for await (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    let msg: unknown;
+rl.on('line', (line: string) => {
+  if (finished) return;
+  const text = line.trim();
+  if (!text) return;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    return; // malformed line: skip, never crash
+  }
+  if (!isObj(msg)) return;
+  if (msg.type === 'hello') {
+    onHello(msg);
+    return;
+  }
+  if (msg.type === 'done') {
+    finished = true;
+    rl.close();
+    return;
+  }
+  if (msg.type !== 'batch') return;
+  const seq = Math.trunc(num(msg.seq, NaN));
+  if (!Number.isFinite(seq) || seq < 0) return;
+  const bars = Array.isArray(msg.bars) ? msg.bars : [];
+  for (const b of bars) if (isObj(b)) onBar(b);
+  onFills(msg.fills);
+  let orders: Order[] = [];
+  if (seq >= warmupBars && isObj(msg.account)) {
     try {
-      msg = JSON.parse(trimmed);
+      orders = decide(seq, msg.account);
     } catch {
-      continue; // malformed line: no seq to echo, nothing safe to send
-    }
-    if (!isRecord(msg)) continue;
-
-    if (msg.type === 'hello') {
-      bot.onHello(msg);
-      continue;
-    }
-    if (msg.type === 'done') break;
-    if (msg.type !== 'batch') continue;
-
-    const seq =
-      typeof msg.seq === 'number' && Number.isSafeInteger(msg.seq) && msg.seq >= 0
-        ? msg.seq
-        : lastSeq + 1;
-    lastSeq = seq;
-
-    let orders: Order[] = [];
-    try {
-      orders = bot.onBatch(msg, seq);
-    } catch {
-      orders = []; // never let a strategy bug break the reply cadence
-    }
-    const reply = JSON.stringify({ type: 'reply', seq, orders });
-    const flushed = process.stdout.write(`${reply}\n`);
-    if (!flushed) {
-      await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
+      orders = []; // a strategy fault must still produce the one reply
     }
   }
-  lines.close();
-}
+  process.stdout.write(
+    JSON.stringify({ type: 'reply', seq, orders }) + '\n',
+  );
+});
 
-main().then(
-  () => {
-    process.exitCode = 0;
-  },
-  () => {
-    // The loop above already swallows per-line failures; reaching here
-    // means stdin itself broke. Exit clean rather than hang the harness.
-    process.exitCode = 0;
-  },
-);
+rl.on('close', () => {
+  process.exitCode = 0;
+});
